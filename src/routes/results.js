@@ -156,4 +156,69 @@ router.get("/:id/details", requireAuth, async (req, res, next) => {
   }
 });
 
+// DELETE /api/results/:id — teacher/admin can delete a result
+router.delete("/:id", requireAuth, requireRole("teacher", "admin"), async (req, res, next) => {
+  try {
+    const existing = await query("SELECT id FROM results WHERE id = $1", [req.params.id]);
+    if (!existing.rows[0]) return res.status(404).json({ error: "Result not found" });
+    await query("DELETE FROM results WHERE id = $1", [req.params.id]);
+    res.status(204).end();
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/results/student/:studentId — full analytics for one student (teacher or self)
+router.get("/student/:studentId", requireAuth, async (req, res, next) => {
+  try {
+    const isStaff = req.user.role === "teacher" || req.user.role === "admin";
+    const isSelf = req.user.id === Number(req.params.studentId);
+    if (!isStaff && !isSelf) return res.status(403).json({ error: "Access denied" });
+
+    // All results with exam + university info
+    const resultsRes = await query(
+      `SELECT r.id, r.score, r.total, r.percentage, r.submitted_at,
+              e.title AS exam_title, e.year,
+              u.name AS university_name, u.category, u.icon
+       FROM results r
+       JOIN exams e ON e.id = r.exam_id
+       LEFT JOIN universities u ON u.id = e.university_id
+       WHERE r.student_id = $1
+       ORDER BY r.submitted_at ASC`,
+      [req.params.studentId]
+    );
+
+    const results = resultsRes.rows;
+    const total = results.length;
+    const avgPct = total > 0
+      ? Math.round(results.reduce((s, r) => s + Number(r.percentage), 0) / total)
+      : 0;
+    const best = total > 0 ? Math.max(...results.map((r) => Number(r.percentage))) : 0;
+    const lowest = total > 0 ? Math.min(...results.map((r) => Number(r.percentage))) : 0;
+    const passed = results.filter((r) => Number(r.percentage) >= 50).length;
+
+    // Per-university breakdown
+    const univMap = {};
+    for (const r of results) {
+      const key = r.university_name || "Other";
+      if (!univMap[key]) univMap[key] = { name: key, icon: r.icon, scores: [] };
+      univMap[key].scores.push(Number(r.percentage));
+    }
+    const byUniversity = Object.values(univMap).map((u) => ({
+      name: u.name,
+      icon: u.icon,
+      count: u.scores.length,
+      avg: Math.round(u.scores.reduce((a, b) => a + b, 0) / u.scores.length),
+    }));
+
+    res.json({
+      stats: { total, avgPct, best, lowest, passRate: total > 0 ? Math.round((passed / total) * 100) : 0 },
+      history: results,
+      byUniversity,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 export default router;
